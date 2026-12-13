@@ -198,7 +198,7 @@ if (process.platform === 'win32' && ['dev', 'bundle', 'release'].includes(task))
   await import('./prepare-cli-launcher.mjs')
 }
 if (['linux', 'darwin'].includes(process.platform) && ['dev', 'bundle', 'release'].includes(task)) {
-  await import('./prepare-hookd.mjs')
+  if (!darwin || env.KIMOCHI_CACHED_HELPERS !== 'true') await import('./prepare-hookd.mjs')
 }
 
 if (task === 'dev') {
