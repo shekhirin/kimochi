@@ -1,0 +1,97 @@
+name: Kimochi Dev
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency: kimochi-dev
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    if: github.repository == 'shekhirin/kimochi' && github.ref == 'refs/heads/main'
+    runs-on: ${{ vars.MACOS_RUNNER == 'macos-26' && 'macos-26' || 'xcode-27' }}
+    environment: macos-release
+    timeout-minutes: 120
+    env:
+      COPYFILE_DISABLE: '1'
+      KIMOCHI_TARGET: aarch64-apple-darwin
+      APP: src-tauri/target/release/bundle/macos/Kimochi Dev.app
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install dependencies
+        run: |
+          rustup target add x86_64-pc-windows-gnullvm i686-pc-windows-gnullvm
+          node scripts/sync-extension.mjs --all --if-missing
+          npm ci --no-audit --no-fund
+      - name: Check the app
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        run: |
+          npm run format:check
+          npm run lint
+          npm run typecheck
+          npm test
+          npm run check:rust
+          cargo clippy --manifest-path vocr-core/Cargo.toml --all-targets -- -D warnings
+          for crate in capture-core speech-core screenai vocr-core; do
+            DYLD_LIBRARY_PATH=/usr/lib/swift cargo test --manifest-path "$crate/Cargo.toml"
+          done
+      - name: Sign and notarize Kimochi Dev
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_CONTENT: ${{ secrets.APPLE_API_KEY_CONTENT }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          KIMOCHI_TRIAL_BUILD: '1'
+          KIMOCHI_FORK_RELEASE: '1'
+        run: |
+          set -eu
+          umask 077
+          kc="$RUNNER_TEMP/signing.keychain-db"
+          export APPLE_API_KEY_PATH="$RUNNER_TEMP/key.p8"
+          trap 'security delete-keychain "$kc" || true; rm -f "$APPLE_API_KEY_PATH" "$RUNNER_TEMP/cert.p12"' EXIT
+          password=$(openssl rand -hex 24)
+          security create-keychain -p "$password" "$kc"
+          security set-keychain-settings -lut 7200 "$kc"
+          security unlock-keychain -p "$password" "$kc"
+          printf %s "$APPLE_CERTIFICATE" | base64 -D > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$kc"
+          security list-keychains -d user -s "$kc" "$HOME/Library/Keychains/login.keychain-db"
+          printf '%s\n' "$APPLE_API_KEY_CONTENT" > "$APPLE_API_KEY_PATH"
+          unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_API_KEY_CONTENT
+          umask 022
+          node scripts/prepare-fork-release.mjs
+          npm run release:bundle
+          codesign --verify --deep --strict "$APP"
+          xcrun stapler validate "$APP"
+          spctl --assess --type execute "$APP"
+      - name: Sign the update
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: node scripts/updater-artifacts.mjs sign --product 'Kimochi Dev' --out ../updater
+      - name: Publish the latest successful main build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          tag="v$version"
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" == "$GITHUB_SHA" ]] || exit 0
+          ditto -c -k --keepParent "$APP" ../Kimochi-Dev.app.zip
+          printf 'Kimochi Dev for Apple Silicon built from %s.\n' "$GITHUB_SHA" > ../notes.md
+          node scripts/updater-artifacts.mjs manifest --version "$version" --tag "$tag" --repo "$GITHUB_REPOSITORY" \
+            --sidecars ../updater --notes ../notes.md --out ../updater/latest.json
+          gh release create "$tag" --target "$GITHUB_SHA" --latest --title "Kimochi Dev $version" \
+            --notes-file ../notes.md ../Kimochi-Dev.app.zip ../updater/*.tar.gz ../updater/*.sig ../updater/latest.json
