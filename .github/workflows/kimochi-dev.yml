@@ -11,7 +11,7 @@ permissions:
 jobs:
   macos:
     if: github.repository == 'shekhirin/kimochi' && github.ref == 'refs/heads/main'
-    runs-on: ${{ vars.MACOS_RUNNER == 'macos-26' && 'macos-26' || 'xcode-27' }}
+    runs-on: ${{ 'xcode-27' }}
     environment: macos-release
     timeout-minutes: 120
     env:
@@ -25,6 +25,16 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: xcode-27
+          cache-bin: false
+          workspaces: |
+            src-tauri
+            capture-core
+            speech-core
+            vocr-core
+            screenai
       - name: Install dependencies
         run: |
           rustup target add x86_64-pc-windows-gnullvm i686-pc-windows-gnullvm
@@ -32,7 +42,7 @@ jobs:
           npm ci --no-audit --no-fund
       - name: Check the app
         env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          CARGO_TARGET_DIR: ${{ github.workspace }}/src-tauri/target
           CARGO_PROFILE_DEV_DEBUG: '0'
           CARGO_PROFILE_TEST_DEBUG: '0'
         run: |
