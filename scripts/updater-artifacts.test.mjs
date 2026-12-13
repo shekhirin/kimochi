@@ -80,6 +80,7 @@ test('a stale bundle of another name or version beside this build is left alone'
   const mac = plan('aarch64-apple-darwin', '0.2.0', macBundles)
   assert.equal(mac[0].source, 'macos/Kimochi.app')
   const trial = plan('aarch64-apple-darwin', '0.2.0', macBundles, 'Kimochi Dev')
+  assert.equal(trial[0].asset, 'Kimochi-Dev_0.2.0_aarch64.app.tar.gz')
   assert.equal(trial[0].source, 'macos/Kimochi Dev.app')
   const win = plan('x86_64-pc-windows-msvc', '0.2.0', [
     'nsis/Kimochi_0.1.0_x64-setup.exe',
