@@ -84,7 +84,7 @@ export function plan(triple, version, files, product = 'Kimochi') {
           key,
           bundle,
           source: app,
-          asset: `${product}_${version}_${archName(triple)}.app.tar.gz`,
+          asset: `${product.replaceAll(' ', '-')}_${version}_${archName(triple)}.app.tar.gz`,
           archive: true
         }
       }

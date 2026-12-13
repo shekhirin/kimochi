@@ -1,5 +1,7 @@
 name: CI
 
+# On shekhirin/kimochi, main runs the full check matrix and then publishes only
+# Kimochi Dev for Apple Silicon. Only that job receives the macos-release secrets.
 # Everything runs on GitHub's own runners (free and unmetered for a public repository).
 #
 # - A pull request runs `Lint` (formatting, oxlint, typecheck) and `Checks` (the tests and the
@@ -10,8 +12,7 @@ name: CI
 #   Windows ARM64). It also refreshes the caches pull requests start from.
 # - A `v*` tag (made by `npm run release -- <x.y.z>`, scripts/cut-release.mjs) runs the checks on
 #   every platform, then builds, signs and uploads an optimised bundle per platform into a draft
-#   release, which the `manifest` job publishes once every platform has succeeded. Only a tag
-#   builds bundles or publishes.
+#   release, which the `manifest` job publishes once every platform has succeeded. This tag flow is for upstream.
 #
 # Caches (all saved from `main` only, so pull requests read them without crowding them out):
 # node_modules per OS and lockfile, the engine downloads (extensions/), Linux's apt packages
@@ -116,11 +117,13 @@ jobs:
           PLATFORM: ${{ inputs.platform }}
         with:
           script: |
-            const tag = context.ref.startsWith('refs/tags/v')
+            const fork = process.env.GITHUB_REPOSITORY === 'shekhirin/kimochi'
+            const publish = fork && context.eventName === 'push' && context.ref === 'refs/heads/main'
+            const tag = !fork && context.ref.startsWith('refs/tags/v')
             const pr = context.eventName === 'pull_request'
             // `trial`: a manual run's release build, with nothing uploaded to a release.
-            const mode = tag ? 'release' : process.env.SKIP === 'true' ? 'skip' : process.env.TRIAL === 'true' ? 'trial' : 'check'
-            const profile = mode === 'release' || mode === 'trial' ? 'release' : 'debug'
+            const mode = publish ? 'fork' : tag ? 'release' : process.env.SKIP === 'true' ? 'skip' : process.env.TRIAL === 'true' ? 'trial' : 'check'
+            const profile = publish || mode === 'release' || mode === 'trial' ? 'release' : 'debug'
 
             // A pull request that changes only the website or Markdown leaves the app as it was
             // (the same rule as the push filter above).
@@ -140,10 +143,10 @@ jobs:
             }
 
             const bundle = `src-tauri/target/${profile}/bundle`
-            const macProduct = mode === 'trial' ? 'Kimochi Dev' : 'Kimochi'
+            const macProduct = publish || mode === 'trial' ? 'Kimochi Dev' : 'Kimochi'
             const macArchive = macProduct.replaceAll(' ', '-') + '.app.zip'
             const platforms = [
-              { id: 'macos', name: 'macOS', runner: 'macos-latest', target: 'aarch64-apple-darwin',
+              { id: 'macos', name: 'macOS', runner: fork ? 'macos-15' : 'macos-latest', target: 'aarch64-apple-darwin',
                 artifacts: `${bundle}/macos/${macArchive}`, product: macProduct, pr: true },
               { id: 'windows-x64', name: 'Windows x64', runner: 'windows-2025', target: 'x86_64-pc-windows-msvc',
                 artifacts: `${bundle}/nsis/*-setup.exe`, pr: true },
@@ -167,7 +170,7 @@ jobs:
             // The npm script per mode: `npm run release` itself cuts a release (cut-release.mjs).
             core.setOutput('script', profile === 'release' ? 'release:bundle' : 'bundle')
             core.setOutput('checks', JSON.stringify({ include: checks }))
-            core.setOutput('bundles', JSON.stringify({ include: chosen }))
+            core.setOutput('bundles', JSON.stringify({ include: publish ? chosen.filter((p) => p.id === 'macos') : chosen }))
             await core.summary
               .addHeading(`Mode: ${mode}${only ? ` (${only} only)` : ''}${app ? '' : ' (website and docs only: lint only)'}`, 3)
               .addList(checks.map((p) => `${p.name} → ${p.runner}`))
@@ -394,11 +397,12 @@ jobs:
 
   bundle:
     name: Bundle (${{ matrix.name }})
-    needs: [plan, lint, checks]
+    needs: [plan, lint, checks, ci]
+    environment: ${{ needs.plan.outputs.mode == 'fork' && 'macos-release' || 'bundles' }}
     permissions:
       contents: write
-    # Only a tag (or a trial) bundles, and only once every platform's checks passed.
-    if: ${{ !cancelled() && (needs.plan.outputs.mode == 'release' || needs.plan.outputs.mode == 'trial') && needs.lint.result == 'success' && needs.checks.result == 'success' }}
+    # The fork's main branch publishes only after the aggregate CI check passes.
+    if: ${{ !cancelled() && needs.ci.result == 'success' && (needs.plan.outputs.mode == 'fork' || needs.plan.outputs.mode == 'release' || needs.plan.outputs.mode == 'trial') && needs.lint.result == 'success' && needs.checks.result == 'success' }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.bundles) }}
@@ -504,6 +508,13 @@ jobs:
           echo "$SHA256  $bin/artifact-signing-cli.exe" | sha256sum -c -
           echo "$bin" >> "$GITHUB_PATH"
 
+      - name: Prepare the fork version and update feed
+        if: needs.plan.outputs.mode == 'fork'
+        run: |
+          [[ "$HAS_APPLE_SIGNING" == true && "$(uname -m)" == arm64 ]]
+          node scripts/prepare-fork-release.mjs
+          echo 'KIMOCHI_FORK_RELEASE=1' >> "$GITHUB_ENV"
+
       # macOS signing and notarisation are tauri's own: given APPLE_SIGNING_IDENTITY it signs the
       # .app with the hardened runtime, and given the App Store Connect API key (issuer, key id and
       # the .p8 file) it notarises the .app and staples the ticket, failing the build when Apple
@@ -561,7 +572,7 @@ jobs:
       - name: Bundle (${{ needs.plan.outputs.mode }})
         run: npm run ${{ needs.plan.outputs.script }}
         env:
-          KIMOCHI_TRIAL_BUILD: ${{ needs.plan.outputs.mode == 'trial' && '1' || '' }}
+          KIMOCHI_TRIAL_BUILD: ${{ (needs.plan.outputs.mode == 'fork' || needs.plan.outputs.mode == 'trial') && '1' || '' }}
           # Windows: scripts/sign-windows.mjs (signCommand) signs when these are present and
           # skips with a warning otherwise. KIMOCHI_REQUIRE_SIGNING makes a partial secret set
           # an error rather than a silently unsigned installer.
@@ -624,6 +635,23 @@ jobs:
           PRODUCT_NAME: ${{ matrix.product }}
           ARCHIVE: ${{ matrix.artifacts }}
         run: ditto -c -k --keepParent "src-tauri/target/${{ needs.plan.outputs.profile }}/bundle/macos/$PRODUCT_NAME.app" "$ARCHIVE"
+
+      - name: Publish signed Kimochi Dev update
+        if: needs.plan.outputs.mode == 'fork'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ARCHIVE: ${{ matrix.artifacts }}
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          tag="v$version"
+          [[ "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" == "$GITHUB_SHA" ]] || exit 0
+          printf 'Kimochi Dev for Apple Silicon built from %s.\n' "$GITHUB_SHA" > ../notes.md
+          node scripts/updater-artifacts.mjs manifest --version "$version" --tag "$tag" --repo "$GH_REPO" \
+            --sidecars ../updater --notes ../notes.md --out ../updater/latest.json
+          gh release create "$tag" --target "$GITHUB_SHA" --latest --title "Kimochi Dev $version" \
+            --notes-file ../notes.md "$ARCHIVE" ../updater/*.tar.gz ../updater/*.sig ../updater/latest.json
 
       # Releases keep tauri's versioned file names.
       - name: Upload to release

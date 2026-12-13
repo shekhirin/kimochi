@@ -177,7 +177,10 @@ fn automatic(_app: &tauri::AppHandle) -> bool {
         return true;
     }
     #[cfg(target_os = "macos")]
-    if _app.config().identifier == crate::cli::endpoint::MACOS_DEV_IDENTIFIER {
+    // Only the fork release job supplies its own updater key and feed. Trials stay local.
+    if _app.config().identifier == crate::cli::endpoint::MACOS_DEV_IDENTIFIER
+        && option_env!("KIMOCHI_FORK_RELEASE") != Some("1")
+    {
         return false;
     }
     !cfg!(debug_assertions)
