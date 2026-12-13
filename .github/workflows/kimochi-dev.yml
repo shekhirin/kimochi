@@ -4,28 +4,32 @@ on:
     branches: [main]
   workflow_dispatch:
 
-concurrency: kimochi-dev
+concurrency:
+  group: kimochi-dev-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
-  contents: write
+  contents: read
+env:
+  COPYFILE_DISABLE: '1'
+  KIMOCHI_TARGET: aarch64-apple-darwin
 
 jobs:
-  macos:
-    if: github.repository == 'shekhirin/kimochi' && github.ref == 'refs/heads/main'
-    runs-on: ${{ 'xcode-27' }}
-    environment: macos-release
-    timeout-minutes: 120
-    env:
-      COPYFILE_DISABLE: '1'
-      KIMOCHI_TARGET: aarch64-apple-darwin
-      APP: src-tauri/target/release/bundle/macos/Kimochi Dev.app
+  checks:
+    if: &main github.repository == 'shekhirin/kimochi' && github.ref == 'refs/heads/main'
+    runs-on: &mac ${{ 'xcode-27' }}
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - &checkout
+        uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - &node
+        uses: actions/setup-node@v4
         with:
           node-version: 22
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # rust-cache includes the job id, so checks and release builds save independently.
+      - &rust
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: xcode-27
           cache-bin: false
@@ -35,36 +39,93 @@ jobs:
             speech-core
             vocr-core
             screenai
-      - name: Install dependencies
+      - name: Install test dependencies
         run: |
-          rustup target add x86_64-pc-windows-gnullvm i686-pc-windows-gnullvm
           node scripts/sync-extension.mjs --all --if-missing
           npm ci --no-audit --no-fund
       - name: Check the app
-        env: &checks
+        env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/src-tauri/target
           CARGO_PROFILE_DEV_DEBUG: '0'
           CARGO_PROFILE_TEST_DEBUG: '0'
         run: |
-          npm run format:check
-          npm run lint
-          npm run typecheck
-          npm test
-          npm run check:rust
-          cargo clippy --manifest-path vocr-core/Cargo.toml --all-targets -- -D warnings
+          # Only overlap the frontend with Cargo. check:rust regenerates dist/.
+          (npm run format:check && npm run lint && npm run typecheck && npm test) &
+          frontend=$!
+          cargo test --manifest-path capture-core/Cargo.toml --test livetext --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/build.jsonl"
+          fixture=$(jq -ers '.[] | select(.target.name == "livetext") | .executable // empty' "$RUNNER_TEMP/build.jsonl")
+          # Compilation is required. Run the standalone fixture without holding Cargo's lock.
+          perl -e 'alarm 240; $ENV{DYLD_LIBRARY_PATH}="/usr/lib/swift"; exec @ARGV' "$fixture" > "$RUNNER_TEMP/livetext.log" 2>&1 &
+          live=$!
           export DYLD_LIBRARY_PATH=/usr/lib/swift
           cargo test --manifest-path capture-core/Cargo.toml --lib --bins --examples
           cargo test --manifest-path capture-core/Cargo.toml --doc
-          cargo test --manifest-path capture-core/Cargo.toml --test livetext --no-run
+          wait "$frontend"
+          npm run check:rust
+          cargo clippy --manifest-path vocr-core/Cargo.toml --all-targets -- -D warnings
           for crate in speech-core screenai vocr-core; do
             cargo test --manifest-path "$crate/Cargo.toml"
           done
-      # Hosted VisionKit can return empty OCR even when the same fixtures pass on a physical Mac.
-      - name: Apple Live Text on the hosted Mac (advisory)
-        continue-on-error: true
-        timeout-minutes: 4
-        env: *checks
-        run: DYLD_LIBRARY_PATH=/usr/lib/swift cargo test --manifest-path capture-core/Cargo.toml --test livetext
+          wait "$live" || echo "::warning::Apple Live Text failed on the hosted Mac (advisory)"
+          cat "$RUNNER_TEMP/livetext.log"
+
+  # Preserve the original job id to reuse the existing release cache.
+  macos:
+    if: *main
+    name: Build Apple Silicon app
+    runs-on: *mac
+    timeout-minutes: 90
+    steps:
+      - *checkout
+      - *node
+      - *rust
+      - id: rustc
+        run: echo "version=$(rustc --version)" >> "$GITHUB_OUTPUT"
+      # Cache the finished Wine helpers, avoiding the LLVM-MinGW download on hits.
+      - uses: actions/cache@v4
+        id: helpers
+        with:
+          path: src-tauri/resources/hookd
+          key: wine-${{ steps.rustc.outputs.version }}-${{ hashFiles('hookd/**', 'voicehook/**', '.cargo/config.toml', 'scripts/prepare-hookd.mjs', 'scripts/macos-hook-toolchain.mjs') }}
+      - if: steps.helpers.outputs.cache-hit != 'true'
+        run: rustup target add x86_64-pc-windows-gnullvm i686-pc-windows-gnullvm
+      - name: Compile release without signing credentials
+        env:
+          KIMOCHI_ADHOC: '1'
+          KIMOCHI_TRIAL_BUILD: '1'
+          KIMOCHI_FORK_RELEASE: '1'
+          KIMOCHI_CACHED_HELPERS: ${{ steps.helpers.outputs.cache-hit }}
+        run: |
+          npm ci --no-audit --no-fund
+          node scripts/prepare-fork-release.mjs
+          npm run release:bundle -- --no-sign
+          tar -cf release.tar src-tauri/target/release/kimochi src-tauri/resources
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-inputs
+          path: release.tar
+          retention-days: 1
+          overwrite: true
+
+  release:
+    needs: [checks, macos]
+    runs-on: *mac
+    environment: macos-release
+    permissions:
+      contents: write
+    timeout-minutes: 30
+    env:
+      APP: src-tauri/target/release/bundle/macos/Kimochi Dev.app
+    steps:
+      - *checkout
+      - *node
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-inputs
+      - name: Restore compiled app and resources
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          tar -xf release.tar
       - name: Sign and notarize Kimochi Dev
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -73,8 +134,6 @@ jobs:
           APPLE_API_KEY_CONTENT: ${{ secrets.APPLE_API_KEY_CONTENT }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          KIMOCHI_TRIAL_BUILD: '1'
-          KIMOCHI_FORK_RELEASE: '1'
         run: |
           set -eu
           umask 077
@@ -93,7 +152,13 @@ jobs:
           unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_API_KEY_CONTENT
           umask 022
           node scripts/prepare-fork-release.mjs
-          npm run release:bundle
+          # Sign nested code before Tauri seals and notarizes the outer app.
+          sign=(codesign --force --sign "$APPLE_SIGNING_IDENTITY" --timestamp --options runtime)
+          for lib in src-tauri/resources/meikiocr/runtime/*.dylib; do
+            "${sign[@]}" "$lib"
+          done
+          "${sign[@]}" --entitlements src-tauri/screenai-worker.entitlements src-tauri/resources/screenai/kimochi-screenai-worker
+          node_modules/.bin/tauri bundle --bundles app --config src-tauri/tauri.dev-macos.conf.json
           codesign --verify --deep --strict "$APP"
           xcrun stapler validate "$APP"
           spctl --assess --type execute "$APP"
