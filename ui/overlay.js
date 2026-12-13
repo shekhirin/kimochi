@@ -6810,6 +6810,16 @@ void native.optional('texthook_status').then((status) => {
   onHookStatus(status)
   replayHookLine()
 })
+listenAtStartup('browser-dictionary', async ({ payload }) => {
+  const { action, body, reply } = payload
+  try {
+    const { browserDictionary } = await import('./browser-dictionary.js')
+    const value = await browserDictionary(extensionApi, action, body)
+    await window.__TAURI__.event.emit(reply, { value })
+  } catch (error) {
+    await window.__TAURI__.event.emit(reply, { error: String(error?.message ?? error) })
+  }
+})
 
 // The raw name, ours included: "Kimochi is frontmost" and "no signal yet" are
 // different states, and only the tracker may collapse them.

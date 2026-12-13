@@ -8,6 +8,10 @@ Headings inside a version are optional: `### Added`, `### Changed`, `### Fixed`,
 
 ## [Unreleased]
 
+### Added
+
+- In the browser extension, select an area, picture, video or visible tab to look up words and add Anki cards with a screenshot of the selection. Change the lookup key in Settings → Browser Extension.
+
 ### Fixed
 
 - 📝 Anki cards mined from the desktop OCR overlay or browser extension now include earlier lines of wrapped subtitles, including centered captions.
