@@ -25,7 +25,7 @@
 
 import { mapAnnotations, mapRect } from './geometry.js'
 import { visibleAnnotations, groupTextAnnotations, getBoundingBox } from './annotations.js'
-import { brokenWordStart, joiner, wordBreak } from './script-text.js'
+import { brokenWordStart, joinBrokenWords, joiner, wordBreak } from './script-text.js'
 import { languageOf } from './languages.js'
 import { layoutParts, characterCells, charsOf, squeezeMargins, wholeWords } from './text-layout.js'
 import { textStyle, textUnits, wordPieces, estimateAdvance, TEXT_FONT_PROPERTY } from './language-style.js'
@@ -634,8 +634,9 @@ function between(lines, i, j, a, b) {
  * started (within 1.5 em, for an indent or a hanging bracket), and running no further than it did
  * (within 1.5 em): a paragraph wraps where its lines are full, so a line that sticks out past the
  * one before is a line of its own, as a speaker's name over their dialogue, or a longer menu entry
- * under a shorter one, is. Each line carries on into at most one, the nearest, and is carried
- * into from at most one.
+ * under a shorter one, is. Tightly stacked horizontal lines can also wrap around a shared centre,
+ * as in subtitles. Each line carries on into at most one, the nearest, and is carried into from
+ * at most one.
  */
 export function continuations(boxes, alone = () => true) {
   const candidates = boxes.map((box) => (box.granularity === 'block' && !box.bubble && alone(box) ? box : null))
@@ -702,7 +703,13 @@ export function continuations(boxes, alone = () => true) {
         const em = (a.em + b.em) / 2
         const gap = (to.ink - end) / em
         if (gap < -0.3 || gap > 1.25) continue
-        if (Math.abs(a.start - b.start) > em * 1.5 || b.end > a.end + em * 1.5) continue
+        const centered =
+          direction === 0 &&
+          gap <= 0.6 &&
+          b.start >= a.start &&
+          b.end <= a.end &&
+          Math.abs((a.start + a.end) / 2 - (b.start + b.end) / 2) <= em * 0.3
+        if ((!centered && Math.abs(a.start - b.start) > em * 1.5) || b.end > a.end + em * 1.5) continue
         if (!between(strip, from.index, to.index, a, b)) pairs.push({ from: from.index, to: to.index, gap })
       }
     }
@@ -745,6 +752,29 @@ export function lookaheadTexts(
       if (split && text) text = brokenWordStart(text, split)
       text += (split || !spaced ? '' : joiner(boxes[previous].text, boxes[j].text, language)) + boxes[j].text
       previous = j
+    }
+    return text
+  })
+}
+
+/** Earlier boxes in the same reading order, for sentence extraction from a later box. */
+export function lookbehindTexts(boxes, next, language, breaks) {
+  const previous = boxes.map(() => -1)
+  next.forEach((to, from) => {
+    if (to !== -1) previous[to] = from
+  })
+  const lineJoiner = languageOf(language).spaces ? ' ' : ''
+  const pieces = boxes.map((box, index) => {
+    const split = breaks[index]
+    const before = split ? brokenWordStart(box.text, split) : box.text
+    const joined = joinBrokenWords(before, language).replace(/[^\S\n]*\n[^\S\n]*/gu, lineJoiner)
+    const following = boxes[next[index]]
+    return following && !split ? joined + joiner(joined, following.text, language) : joined
+  })
+  return boxes.map((_, index) => {
+    let text = ''
+    for (let i = previous[index], n = 0; i !== -1 && n < LOOKAHEAD; i = previous[i], n++) {
+      text = pieces[i] + text
     }
     return text
   })
@@ -1341,6 +1371,7 @@ export class TextOverlayRenderer {
     // How each box runs into the next across a word a line broke with a hyphen (`boxBreaks`).
     const breaks = boxBreaks(mapped, successors, language)
     const ahead = lookaheadTexts(mapped, successors, LOOKAHEAD, language, breaks)
+    const behind = lookbehindTexts(mapped, successors, language, breaks)
     // Whether the lookahead spaces its boxes apart, which a selection running into it crosses.
     this.spaced = languageOf(language).spaces
     // Every box fitted over the text it was read from, rows set at one size (text-layout.js).
@@ -1356,15 +1387,19 @@ export class TextOverlayRenderer {
       }`
       const runs = layouts[index]
       const split = breaks[index]
+      const scanText = split ? brokenWordStart(box.text, split) : box.text
+      const sentence = behind[index] + scanText + ahead[index]
       const makeKey = () => wordKey(box, runs, split)
       const retained = !scanning && reuse(makeKey, box.text, box, className, index, split)
       if (retained) {
         retained.next = successors[index]
+        retained.element.renderSentence = sentence
+        if (retained.lookbehind.textContent !== behind[index]) retained.lookbehind.textContent = behind[index]
         if (retained.lookahead.textContent !== ahead[index]) retained.lookahead.textContent = ahead[index]
         this.words.push(retained)
         return
       }
-      let element, text, current, lookahead
+      let element, text, current, lookahead, lookbehind
       const run = runs?.[0]
       const simple = run && runs.length === 1 && run.text === box.text && !placedGlyphs(run) && !split && !box.surface
       if (simple && template && sameWordStyle(template, box, run, className, vertical)) {
@@ -1372,7 +1407,8 @@ export class TextOverlayRenderer {
         element.style.left = `${box.x}px`
         element.style.top = `${box.y}px`
         text = element.firstElementChild
-        current = text.firstElementChild
+        lookbehind = text.firstElementChild
+        current = lookbehind.nextElementSibling
         current.textContent = box.text
         lookahead = text.lastElementChild
         lookahead.textContent = ahead[index]
@@ -1446,12 +1482,16 @@ export class TextOverlayRenderer {
         lookahead = document.createElement('span')
         lookahead.className = 'ocr-lookahead'
         lookahead.textContent = ahead[index]
-        text.append(current, lookahead)
+        lookbehind = document.createElement('span')
+        lookbehind.className = 'ocr-lookbehind'
+        text.append(lookbehind, current, lookahead)
         element.append(text)
 
         if (simple && element.cloneNode) template = { element, box, run, className }
       }
       Object.defineProperty(element, 'renderKey', wordKeyProperty)
+      lookbehind.textContent = behind[index]
+      element.renderSentence = sentence
       element.renderText = box.text
       // Whether the box ends in a word the line broke (`boxBreaks`), drawn apart from its text.
       element.renderBreak = split
@@ -1461,11 +1501,12 @@ export class TextOverlayRenderer {
         element,
         text,
         current,
+        lookbehind,
         lookahead,
         // How the box's text is laid over the source, for placing its characters (`charRects`).
         runs,
         // The box's text as a lookup reads it: without the hyphen a line broke a word with.
-        scanText: split ? brokenWordStart(box.text, split) : box.text,
+        scanText,
         index,
         // The word after this one in reading order, which is where its lookahead begins.
         next: successors[index],

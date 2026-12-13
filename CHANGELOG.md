@@ -10,6 +10,7 @@ Headings inside a version are optional: `### Added`, `### Changed`, `### Fixed`,
 
 ### Fixed
 
+- 📝 Anki cards mined from the desktop OCR overlay or browser extension now include earlier lines of wrapped subtitles, including centered captions.
 - 🍎 MeikiOCR loads its bundled runtime in ad-hoc-signed macOS builds.
 - Windows: dictionary custom CSS with `user-select: all` works in pop-ups again. Clicking such an element, a dictionary's name tag for example, selects all of its text, so Anki handlebars that read the selected text get it. Thanks to ななほし for the report!
 

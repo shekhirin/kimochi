@@ -202,7 +202,7 @@ export async function installApiLookup({
     sentenceOf: (node) => {
       const box = node.parentElement?.closest(LOOKUP_TEXT)
       // A word a line broke with a hyphen goes on the card whole.
-      return box ? joinBrokenWords(textOf(box), language) : null
+      return box ? joinBrokenWords(box.renderSentence ?? textOf(box), language) : null
     },
     tokenize: (text, scanLength) =>
       invoke('yomitan_tokenize', { baseUrl: baseUrl(), body: { text, scan_length: scanLength } }),
